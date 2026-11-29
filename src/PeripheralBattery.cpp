@@ -127,7 +127,11 @@ static bool IoSync(HANDLE h, bool write, BYTE* buf, DWORD len, DWORD timeoutMs, 
             ok = GetOverlappedResult(h, &ov, done, FALSE);
         else
         {
+            // 取消后必须等到操作真正结束，否则栈上的 OVERLAPPED/buffer 会在
+            // 内核仍持有指针时失效
             CancelIo(h);
+            DWORD dummy = 0;
+            GetOverlappedResult(h, &ov, &dummy, TRUE);
             ok = FALSE;
         }
     }
@@ -148,7 +152,7 @@ static int LogiTransact(HANDLE h, BYTE dev, BYTE feat, BYTE func, const BYTE* pa
     DWORD wrote = 0;
     if (!IoSync(h, true, req, 20, 500, &wrote)) return -3;
 
-    ULONGLONG deadline = GetTickCount64() + 250;
+    ULONGLONG deadline = GetTickCount64() + 600;
     while (GetTickCount64() < deadline)
     {
         BYTE buf[20] = {};
@@ -205,9 +209,38 @@ public:
         int level = -1;
         int millivolts = 0;
         bool charging = false;
+        bool stale = false;
     };
 
     Result Poll()
+    {
+        Result r = PollOnce();
+        if (r.level < 0)
+        {
+            // 鼠标在两次轮询之间会休眠，第一包常常超时；稍等再问一次就会回
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            r = PollOnce();
+        }
+
+        if (r.level >= 0)
+        {
+            m_lastLevel = r.level;
+            m_lastMv = r.millivolts;
+            m_lastOk = GetTickCount64();
+            r.stale = false;
+        }
+        else if (m_lastLevel >= 0 && GetTickCount64() - m_lastOk < 86400000ULL)
+        {
+            // 5 分钟内的最近读数仍然可用，避免任务栏在 77% 和未连接之间闪
+            r.level = m_lastLevel;
+            r.millivolts = m_lastMv;
+            r.stale = true;
+        }
+        return r;
+    }
+
+private:
+    Result PollOnce()
     {
         Result r;
         if (!EnsureOpen()) return r;
@@ -218,25 +251,33 @@ public:
         {
             BYTE payload[16] = {};
             int n = LogiTransact(m_hid, (BYTE)m_dev, (BYTE)m_batteryIdx, 0, nullptr, 0, payload);
-            if (n < 0) { Reset(); return r; }
+            if (n < 0) { OnFailure(); return r; }
             if (payload[0] >= 1 && payload[0] <= 100)
             {
+                m_failCount = 0;
                 r.level = payload[0];
                 r.charging = payload[2] == 1 || payload[2] == 2 || payload[2] == 4;
                 return r;
             }
-            Reset();
+            OnFailure();
             return r;
         }
 
         BYTE payload[16] = {};
         int n = LogiTransact(m_hid, (BYTE)m_dev, (BYTE)m_voltageIdx, 0, nullptr, 0, payload);
-        if (n < 0) { Reset(); return r; }
+        if (n < 0) { OnFailure(); return r; }
         int mv = (payload[0] << 8) | payload[1];
-        if (mv <= 0) { Reset(); return r; }
+        if (mv <= 0) { OnFailure(); return r; }
+        m_failCount = 0;
         r.millivolts = mv;
         r.level = VoltageToPercent(mv);
         return r;
+    }
+
+    // 单次失败不丢掉设备索引，连续 3 次才重新探测
+    void OnFailure()
+    {
+        if (++m_failCount >= 3) Reset();
     }
 
 private:
@@ -325,6 +366,10 @@ private:
     int m_dev = -1;
     int m_batteryIdx = 0;
     int m_voltageIdx = 0;
+    int m_lastLevel = -1;
+    int m_lastMv = 0;
+    ULONGLONG m_lastOk = 0;
+    int m_failCount = 0;
 };
 
 //////////////////////////////////////////////////////////////////////////
@@ -335,6 +380,7 @@ struct Snapshot
     int keyboard = -1;
     int mouse = -1;
     int mouseMv = 0;
+    bool mouseStale = false;
 };
 
 static std::mutex g_mutex;
@@ -346,20 +392,31 @@ static LogitechMouse g_mouse;
 
 static void WorkerLoop()
 {
+    int kb = -1;
+    LogitechMouse::Result mr;
+    int tick = 0;
+    bool haveMouse = false;
     while (!g_stop.load())
     {
-        int kb = QueryKeyboard();
-        LogitechMouse::Result mr = g_mouse.Poll();
+        if (tick % 5 == 0) kb = QueryKeyboard();        // 键盘每 5 秒
+        // 鼠标：还没读到过值时每 5 秒重试，拿到值后降到每 60 秒一次
+        if (tick % 60 == 0 || (!haveMouse && tick % 5 == 0))
+        {
+            mr = g_mouse.Poll();
+            if (mr.level >= 0) haveMouse = true;
+        }
 
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             g_snapshot.keyboard = kb;
             g_snapshot.mouse = mr.level;
             g_snapshot.mouseMv = mr.millivolts;
+            g_snapshot.mouseStale = mr.stale;
         }
 
-        for (int i = 0; i < 50 && !g_stop.load(); ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        for (int i = 0; i < 5 && !g_stop.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        tick += 5;
     }
 }
 
@@ -424,9 +481,18 @@ public:
             AppendLog(buf);
         }
 
+        std::wstring mouseText;
+        if (snap.mouse < 0)
+            mouseText = L"未连接";
+        else
+        {
+            mouseText = std::to_wstring(snap.mouse) + L"%";
+            if (snap.mouseMv > 0) mouseText += L"（" + std::to_wstring(snap.mouseMv) + L" mV）";
+            if (snap.mouseStale) mouseText += L"（休眠中，最近读数）";
+        }
+
         m_tooltip = L"NUT65 CU 键盘：" + (snap.keyboard < 0 ? std::wstring(L"未连接") : std::to_wstring(snap.keyboard) + L"%")
-            + L"\nG Pro Wireless 鼠标：" + (snap.mouse < 0 ? std::wstring(L"未连接")
-                : std::to_wstring(snap.mouse) + L"%" + (snap.mouseMv > 0 ? L"（" + std::to_wstring(snap.mouseMv) + L" mV）" : L""));
+            + L"\nG Pro Wireless 鼠标：" + mouseText;
     }
 
     const wchar_t* GetInfo(PluginInfoIndex index) override
@@ -437,7 +503,7 @@ public:
         case TMI_DESCRIPTION: return L"显示 NUT65 CU 键盘（蓝牙）与罗技鼠标（Lightspeed 接收器）的电量";
         case TMI_AUTHOR:      return L"DeepSeek Harness";
         case TMI_COPYRIGHT:   return L"";
-        case TMI_VERSION:     return L"2.0";
+        case TMI_VERSION:     return L"2.1";
         case TMI_URL:         return L"";
         default:              return L"";
         }
