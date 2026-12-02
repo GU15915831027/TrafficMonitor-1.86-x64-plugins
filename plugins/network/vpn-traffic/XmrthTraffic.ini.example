@@ -1,0 +1,8 @@
+[settings]
+; Leave url empty to auto-read the subscription URL from Clash Verge
+; (the link changes every day, so auto is recommended).
+url=
+; Optional: point to a specific profiles.yaml.
+clash_profiles=
+; Refresh interval in minutes (5-1440).
+interval_minutes=30
