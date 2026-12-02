@@ -1,13 +1,14 @@
 @echo off
 setlocal
-REM Build both plugins with MinGW-w64 (x64). Requires g++ in PATH.
+REM 用 MinGW-w64 (x64) 构建「外设电量」和「VPN 剩余流量」两个插件，需要 g++ 在 PATH 里。
+REM 聚合链路速率 / 公网 IP 两个插件用各自的 PowerShell 脚本构建（见 README）。
 set OUT=dist
 if not exist %OUT% mkdir %OUT%
 
-g++ -shared -O2 -static -static-libgcc -static-libstdc++ -Iinclude -o %OUT%\PeripheralBattery.dll src\PeripheralBattery.cpp -lsetupapi -lhid
+g++ -shared -O2 -static -static-libgcc -static-libstdc++ -Iinclude -o %OUT%\PeripheralBattery.dll plugins\devices\peripheral-battery\src\PeripheralBattery.cpp -lsetupapi -lhid
 if errorlevel 1 goto fail
 
-g++ -shared -O2 -static -static-libgcc -static-libstdc++ -Iinclude -o %OUT%\XmrthTraffic.dll src\XmrthTraffic.cpp -lwinhttp
+g++ -shared -O2 -static -static-libgcc -static-libstdc++ -Iinclude -o %OUT%\XmrthTraffic.dll plugins\network\vpn-traffic\src\XmrthTraffic.cpp -lwinhttp
 if errorlevel 1 goto fail
 
 echo Built:
